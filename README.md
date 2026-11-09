@@ -94,8 +94,21 @@ python -m src.models.predict --config configs/default.yaml --model lgbm
 # 7) 闭环调度仿真
 python -m src.simulation.env --config configs/default.yaml --policy forecast
 
-# 8) 可视化
+# 7.1) 仿真诊断（逐次反事实 / headroom / Oracle 上界），s002+s003 × 8 seed，约 40 秒
+python -m src.simulation.diagnostics --config configs/default.yaml \
+  --suite s002,s003 --seeds 8 --cf-moves 300 \
+  --start "2023-01-01 00:00" --end "2023-01-02 00:00"
+
+# 7.2) 绝对边际调度器实验（阈值扫描、无信号对照）
+python -m src.simulation.experiment_marginal --suite s002,s003 --seeds 8
+
+# 8) 可视化（交互看板）
 streamlit run src/visualization/app.py
+
+# 8.1) 报告用静态图（各自独立、只读，约 2–5 秒）
+python -m src.visualization.plot_headroom        # fig3 闲置/拒单错峰
+python -m src.visualization.plot_hole_eta        # fig4 空洞 ETA 分布
+python -m src.visualization.plot_feasible_region # fig5 四条件可行域
 ```
 
 ## 4. 目录结构
@@ -123,14 +136,27 @@ streamlit run src/visualization/app.py
 │   │   ├── stgnn.py
 │   │   └── predict.py
 │   ├── simulation/
-│   │   ├── env.py            # SimPy 离散事件仿真
-│   │   └── policy.py         # Greedy / Forecast-driven
+│   │   ├── env.py                  # SimPy 离散事件仿真（--diagnostics 只加观测）
+│   │   ├── policy.py               # Greedy / Forecast / Marginal（绝对边际）
+│   │   ├── scenarios.py            # s001–s004 场景定义
+│   │   ├── make_fixture.py         # 生成与订单流同量纲的预测 fixture
+│   │   ├── diagnostics.py          # 逐次反事实 / headroom / Oracle 上界 / 覆盖空洞
+│   │   └── experiment_marginal.py  # 阈值扫描与无信号对照
 │   └── visualization/
-│       └── app.py            # Streamlit + Plotly/Folium
+│       ├── app.py                  # Streamlit + Plotly/Folium
+│       ├── plot_metrics.py         # fig1 / fig2 模型对比与消融
+│       ├── plot_headroom.py        # fig3 错峰图
+│       ├── plot_hole_eta.py        # fig4 空间互斥
+│       └── plot_feasible_region.py # fig5 四条件可行域（核心结论图）
 ├── configs/
 │   └── default.yaml
 └── docs/
-    └── api_contract.md
+    ├── api_contract.md
+    ├── report_summary.md           # 摘要/结论段（约 330 字）+ 图表对应表
+    ├── experiments/
+    │   ├── diagnostics.md          # 诊断栈口径与合并说明
+    │   └── marginal.md             # 绝对边际调度器实验与四条件
+    └── figures/                    # fig1–fig5，300 dpi
 ```
 
 ## 5. 时间切分与防泄漏（硬性规范）
@@ -176,7 +202,32 @@ streamlit run src/visualization/app.py
 | 9 | Streamlit 看板、端到端联调 |
 | 10 | 报告、答辩材料、代码整理 |
 
-## 9. 推送到 GitHub
+## 9. 仿真诊断与结论复现
+
+项目的主结论不来自模型指标，而来自三套**只读观测**与一组**受控对照**。全部命令见
+§3 的 7.1–8.1，产物与口径见 [`docs/experiments/diagnostics.md`](docs/experiments/diagnostics.md)、
+[`docs/experiments/marginal.md`](docs/experiments/marginal.md)。摘要与结论段落在
+[`docs/report_summary.md`](docs/report_summary.md)。
+
+| 想回答的问题 | 跑什么 | 看什么 |
+| --- | --- | --- |
+| 预测精度值多少钱 | `diagnostics`（含完美信息对照） | `diag_summary*.parquet` 的 `served_rate` |
+| 每次移动到底赚不赚 | `diagnostics`（逐次反事实） | `cf_positive_share` ≈ 0.6% |
+| 有没有可利用的头寸 | `diagnostics`（Oracle 上界） | `oracle_delta_pp_ub` +0.18~0.32pp |
+| 闲置与缺口是否错峰 | `plot_headroom` | `fig3`，逐时 ρ = −0.71 |
+| 空洞到底多远 | `plot_hole_eta` | `fig4`，中位 56.1 min |
+| 四条件能否同时成立 | `plot_feasible_region` | `fig5`，交集 0 / 24 小时 |
+
+注意事项（踩过的坑，务必遵守）：
+
+1. **信号必须与订单流同量纲。**`fixture_pred_day_s00X.parquet` 已按场景抽稀；若直接喂
+   `predictions/pred_test.parquet`（全量），缺口被放大数十倍，策略会每片撞满配额。
+2. **快照必须早于挪车。**`env.py` 在 `_diag_loop` 里先落快照再进 `_reposition_loop`；
+   改顺序会让逐次反事实的初值失真。
+3. **总量统计回 15 分钟明细做 sum**，不要先按小时平均再求和（会缩水约 4 倍）。
+4. `data/` 全部 gitignored；换机器需先按 §2 准备数据并跑 7.1 之前的步骤。
+
+## 10. 推送到 GitHub
 
 在 GitHub 网页新建**空仓库**（不要勾选自动生成 README），然后：
 
