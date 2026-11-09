@@ -39,6 +39,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-move-ratio", type=float, default=None)
     p.add_argument("--min-demand-gain", type=float, default=None)
     p.add_argument("--out-dir", default=None)
+    p.add_argument("--diagnostics", action="store_true",
+                   help="只读诊断：逐次移动反事实 / 空闲车时 / Oracle 上界（不改变调度行为）")
     return p.parse_args()
 
 
@@ -161,6 +163,14 @@ class DispatchSimulation:
         self._demand_by_step: dict[int, dict[int, float]] = {}
         self._demand_times = None  # set by caller if forecast is used
 
+        # ---- diagnostics（只读观测，默认关闭，不影响任何调度决策）----
+        self._diag = False
+        self.diag_snapshots: list[dict] = []
+
+    def enable_diagnostics(self) -> None:
+        """打开诊断快照。只记录状态，不改变派单/reposition 逻辑。"""
+        self._diag = True
+
     def travel_min(self, a: int, b: int) -> float:
         return self.geo.travel_min(a, b, self.speed)
 
@@ -239,10 +249,31 @@ class DispatchSimulation:
                     }
                 )
 
+    def _diag_loop(self):
+        """只读：每个时间片边界记一次车辆快照（在任何 reposition 之前）。
+
+        快照是下游反事实重放的初值，因此必须早于 ``_reposition_loop`` 执行；
+        两个 process 在同一时刻被调度时，先注册的那个先跑。
+        """
+        step = self.reposition_every
+        while self.env.now + step <= self.horizon:
+            yield self.env.timeout(step)
+            self.diag_snapshots.append(
+                {
+                    "time_min": float(self.env.now),
+                    "zone": np.fromiter((v.zone for v in self.vehicles),
+                                        dtype=np.int32, count=len(self.vehicles)),
+                    "free_at": np.fromiter((v.free_at for v in self.vehicles),
+                                           dtype=np.float64, count=len(self.vehicles)),
+                }
+            )
+
     def run(self, demand_times: pd.DatetimeIndex, demand: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         for arrival, zone in self.requests:
             if arrival <= self.horizon:
                 self.env.process(self._request(arrival, zone))
+        if self._diag:
+            self.env.process(self._diag_loop())
         if self.policy.name == "forecast":
             self.env.process(self._reposition_loop(demand_times, demand))
         self.env.run(until=self.horizon)
@@ -309,7 +340,7 @@ def main() -> None:
     initial = rng.choice(geo.zones, size=int(cfg.get("n_vehicles", 200)), p=weights)
 
     policies = ["greedy", "forecast"] if args.policy == "both" else [args.policy]
-    all_records, summaries = [], []
+    all_records, summaries, sims = [], [], []
     for name in policies:
         policy = make_policy(name, **cfg)
         sim = DispatchSimulation(
@@ -321,7 +352,10 @@ def main() -> None:
             start=start,
             horizon_min=horizon,
         )
+        if args.diagnostics:
+            sim.enable_diagnostics()
         records, summary = sim.run(demand.index, demand)
+        sims.append(sim)
         all_records.append(records)
         summaries.append(summary)
         log.info(
@@ -352,6 +386,15 @@ def main() -> None:
     )
     log.info("结果 -> %s", out_dir)
     print(summary_df.to_string(index=False))
+
+    if args.diagnostics:
+        from src.simulation import diagnostics as _diag
+        _diag.report_from_sims(
+            sims=sims, records=all_records, policies=policies, requests=requests,
+            geo=geo, cfg=cfg, start=start, horizon_min=horizon,
+            zone_min=zone_min, zone_max=zone_max, out_dir=out_dir,
+            diag_kwargs=cfg_all.get("diagnostics", {}),
+        )
 
 
 if __name__ == "__main__":
