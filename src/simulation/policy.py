@@ -35,6 +35,8 @@ class Vehicle:
 
 class DispatchPolicy(ABC):
     name: str = "base"
+    # 是否需要 env 注册 reposition 循环（纯匹配策略为 False）
+    does_reposition: bool = False
 
     def __init__(self, max_wait_min: float = 30.0):
         self.max_wait_min = max_wait_min
@@ -80,6 +82,7 @@ class ForecastPolicy(GreedyPolicy):
     """
 
     name = "forecast"
+    does_reposition = True
 
     def __init__(
         self,
@@ -174,6 +177,195 @@ class ForecastPolicy(GreedyPolicy):
         return moves
 
 
+class MarginalPolicy(GreedyPolicy):
+    """按"绝对边际（预期单数）"决策的极简预调度器。
+
+    与 ``ForecastPolicy`` 的本质差别：后者用**相对量**（需求/供给比）判断缺口，
+    负荷一高就自动把配额用满，于是移动次数随负荷单调上升；本策略只看
+    **这次移动能净增多少单**，净值低于阈值就不动，因此移动次数由"机会"决定，
+    而不是由"配额"决定。
+
+    单次移动的净收益（单位：单 / 窗口）：
+
+        gain(t, eta) = m(D_t, n_t) * clip((W - eta) / W, 0, 1)
+        loss(s)      = m(D_s, n_s - 1)
+        net          = gain - loss
+
+    其中 ``m(D, n) = min(D, n + 1) - min(D, n)`` 是"再加一辆空闲车能多接几单"
+    （0 或 1），``D`` 为窗口内需求，``n`` 为当前空闲车数。``net >= min_net_gain``
+    才移动 —— 阈值是"单"，不是"比例"，这就是所谓绝对边际。
+
+    另外两条现实约束：
+    - ``max_moves_per_step``：每 15 分钟最多动几辆（默认 2）；
+    - ``cooldown_min``：同一辆车两次移动的最小间隔，抑制来回拉扯。
+
+    ``gain_mode`` 决定"缺口"怎么算，这是本策略最关键的一处：
+
+    - ``queue``（默认）：``m(D, n) = min(D, n+1) - min(D, n)``，即"再加一辆
+      空闲车，该区能多接几单"。问题在于它假设匹配是**区内**的，而
+      ``GreedyPolicy.assign`` 实际是 30 分钟半径内最近的空闲车 —— 只要半径内
+      任意位置有车，该区就不缺车，于是这个 gain 系统性高估。
+    - ``hole``：只有当目标区在 ``max_wait_min`` 半径内**一辆空闲车都没有**时
+      才认为有收益（覆盖空洞）。这与"把目标集合从需求缺口改成违约风险"是同
+      一件事，也是诊断结论给出的充要条件之一。
+    """
+
+    name = "marginal"
+    does_reposition = True
+
+    def __init__(
+        self,
+        max_wait_min: float = 30.0,
+        service_time_min: float = 12.0,
+        mean_pickup_min: float = 5.0,
+        window_min: float = 15.0,
+        lookahead_steps: int = 1,
+        min_net_gain: float = 0.5,
+        max_moves_per_step: int = 2,
+        max_eta_min: float = 15.0,
+        cooldown_min: float = 45.0,
+        top_targets: int = 20,
+        gain_mode: str = "queue",
+    ):
+        super().__init__(max_wait_min=max_wait_min)
+        self.service_time_min = float(service_time_min)
+        self.mean_pickup_min = float(mean_pickup_min)
+        self.window_min = float(window_min)
+        self.lookahead_steps = int(lookahead_steps)
+        self.min_net_gain = float(min_net_gain)
+        self.max_moves_per_step = int(max_moves_per_step)
+        self.max_eta_min = float(max_eta_min)
+        self.cooldown_min = float(cooldown_min)
+        self.top_targets = int(top_targets)
+        if gain_mode not in ("queue", "hole"):
+            raise ValueError(f"gain_mode 只支持 queue / hole，收到 {gain_mode}")
+        self.gain_mode = gain_mode
+
+        self._eta_cache: dict[tuple[int, int], float] = {}
+        self._last_move_at: dict[int, float] = {}
+        # 观测计数（不影响决策）
+        self.n_moves = 0
+        self.n_considered_steps = 0
+
+    @property
+    def cycle_min(self) -> float:
+        return self.service_time_min + self.mean_pickup_min
+
+    # ---- 工具 ----
+    def _eta(self, travel_min: TravelTimeFn, a: int, b: int) -> float:
+        key = (a, b)
+        v = self._eta_cache.get(key)
+        if v is None:
+            v = float(travel_min(a, b))
+            self._eta_cache[key] = v
+        return v
+
+    def _marginal(self, D: float, n: float) -> float:
+        """再加一辆空闲车，该区能多接几单（0~1）。"""
+        return float(min(D, n + 1.0) - min(D, n))
+
+    # ---- 预调度 ----
+    def _hole_gain(self, D: dict[int, float], n: dict[int, float],
+                   travel_min: TravelTimeFn) -> dict[int, float]:
+        """覆盖空洞口径：该区 30 分钟半径内没有任何空闲车 → gain = 1。"""
+        srcs = [z for z in D if n.get(z, 0.0) > 0.0]
+        tgts = [z for z in D if D[z] > 0.0]
+        if not srcs or not tgts:
+            return {z: 0.0 for z in D}
+        E = np.empty((len(srcs), len(tgts)), dtype=np.float64)
+        for i, a in enumerate(srcs):
+            for j, b in enumerate(tgts):
+                E[i, j] = self._eta(travel_min, a, b)
+        covered = (E <= self.max_wait_min).any(axis=0)
+        out = {z: 0.0 for z in D}
+        for z, cov in zip(tgts, covered):
+            out[z] = 0.0 if cov else 1.0
+        return out
+
+    def reposition(self, now, idle, next_demand, travel_min, travel_km):
+        if not idle or not next_demand:
+            return []
+        self.n_considered_steps += 1
+
+        W = self.window_min
+        scale = W / 15.0                      # 预测是"单/15min"，折算到窗口
+        idle_by_zone: dict[int, list[Vehicle]] = {}
+        for v in idle:
+            idle_by_zone.setdefault(v.zone, []).append(v)
+
+        zones = sorted({int(z) for z in next_demand} | set(idle_by_zone))
+        D = {z: float(next_demand.get(z, 0.0)) * scale for z in zones}
+        n = {z: float(len(idle_by_zone.get(z, ()))) for z in zones}
+
+        if self.gain_mode == "hole":
+            gain = self._hole_gain(D, n, travel_min)
+        else:
+            gain = {z: self._marginal(D[z], n[z]) for z in zones}
+
+        # 只有"真缺车"的区才可能成为目标
+        targets = [z for z in zones if gain[z] > 0.0]
+        if not targets:
+            return []
+        targets.sort(key=gain.get, reverse=True)
+        targets = targets[: self.top_targets]
+
+        def loss_of(z: int) -> float:
+            """从 z 抽走一辆车的机会成本（单）。"""
+            if self.gain_mode == "hole":
+                # 抽走最后一辆覆盖车才会真正丢掉该区的覆盖
+                return 1.0 if (D[z] > 0.0 and n[z] <= 1.0) else 0.0
+            return self._marginal(D[z], n[z] - 1.0)
+
+        moves: list[tuple[Vehicle, int, float]] = []
+        for _ in range(self.max_moves_per_step):
+            best: tuple[float, Vehicle, int, float] | None = None
+            for tgt in targets:
+                g = gain[tgt]
+                if g <= 0.0:
+                    continue
+
+                for src, cars in idle_by_zone.items():
+                    if src == tgt or not cars or n[src] <= 0.0:
+                        continue
+                    loss = loss_of(src)
+                    if loss >= 1.0:
+                        continue                             # 源区本就吃不饱，别动
+                    eta = self._eta(travel_min, src, tgt)
+                    if eta > self.max_eta_min:
+                        continue
+                    fade = max(0.0, (W - eta) / W)
+                    net = g * fade - loss
+                    if net < self.min_net_gain:
+                        continue
+
+                    v = next(
+                        (x for x in cars
+                         if now - self._last_move_at.get(x.vid, -1e9) >= self.cooldown_min),
+                        None,
+                    )
+                    if v is None:
+                        continue
+                    if best is None or net > best[0]:
+                        best = (net, v, tgt, eta)
+            if best is None:
+                break
+
+            _, vehicle, tgt, eta = best
+            src = vehicle.zone
+            moves.append((vehicle, tgt, eta))
+            self._last_move_at[vehicle.vid] = now
+            idle_by_zone[src].remove(vehicle)
+            n[src] -= 1.0
+            n[tgt] += 1.0
+            if self.gain_mode == "hole":
+                gain[tgt] = 0.0          # 补上一辆就不再是空洞
+            else:
+                gain[tgt] = self._marginal(D[tgt], n[tgt])
+            self.n_moves += 1
+
+        return moves
+
+
 def make_policy(name: str, **kwargs) -> DispatchPolicy:
     """从配置构造策略；未知键忽略，缺失键走默认值。"""
     name = str(name).lower()
@@ -190,6 +382,20 @@ def make_policy(name: str, **kwargs) -> DispatchPolicy:
             min_demand_gain=float(kwargs.get("min_demand_gain", 0.3)),
             lookahead_steps=int(kwargs.get("lookahead_steps", 1)),
             mean_pickup_min=float(kwargs.get("mean_pickup_min", 5.0)),
+        )
+
+    if name == "marginal":
+        return MarginalPolicy(
+            max_wait_min=max_wait,
+            service_time_min=float(kwargs.get("service_time_min", 12.0)),
+            mean_pickup_min=float(kwargs.get("mean_pickup_min", 5.0)),
+            window_min=float(kwargs.get("window_min", 15.0)),
+            lookahead_steps=int(kwargs.get("lookahead_steps", 1)),
+            min_net_gain=float(kwargs.get("min_net_gain", 0.5)),
+            max_moves_per_step=int(kwargs.get("max_moves_per_step", 2)),
+            max_eta_min=float(kwargs.get("max_eta_min", 15.0)),
+            cooldown_min=float(kwargs.get("cooldown_min", 45.0)),
+            gain_mode=str(kwargs.get("gain_mode", "queue")),
         )
 
     raise ValueError(f"未知策略: {name}")

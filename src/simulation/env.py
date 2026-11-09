@@ -31,13 +31,18 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run dispatch simulation.")
     p.add_argument("--config", default="configs/default.yaml")
     p.add_argument("--pred", default=None)
-    p.add_argument("--policy", default="both", choices=["greedy", "forecast", "both"])
+    p.add_argument("--policy", default="both",
+                   choices=["greedy", "forecast", "marginal", "both", "all"])
     p.add_argument("--start", default=None)
     p.add_argument("--end", default=None)
     p.add_argument("--n-vehicles", type=int, default=None)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--max-move-ratio", type=float, default=None)
     p.add_argument("--min-demand-gain", type=float, default=None)
+    p.add_argument("--min-net-gain", type=float, default=None,
+                   help="marginal 策略的绝对边际阈值（单位：单/窗口）")
+    p.add_argument("--gain-mode", default=None, choices=["queue", "hole"],
+                   help="marginal 策略的收益口径：queue=区内排队缺口，hole=30min 覆盖空洞")
     p.add_argument("--out-dir", default=None)
     p.add_argument("--diagnostics", action="store_true",
                    help="只读诊断：逐次移动反事实 / 空闲车时 / Oracle 上界（不改变调度行为）")
@@ -274,7 +279,7 @@ class DispatchSimulation:
                 self.env.process(self._request(arrival, zone))
         if self._diag:
             self.env.process(self._diag_loop())
-        if self.policy.name == "forecast":
+        if self.policy.does_reposition:
             self.env.process(self._reposition_loop(demand_times, demand))
         self.env.run(until=self.horizon)
 
@@ -313,6 +318,10 @@ def main() -> None:
         cfg["max_move_ratio"] = args.max_move_ratio
     if args.min_demand_gain is not None:
         cfg["min_demand_gain"] = args.min_demand_gain
+    if args.min_net_gain is not None:
+        cfg["min_net_gain"] = args.min_net_gain
+    if args.gain_mode is not None:
+        cfg["gain_mode"] = args.gain_mode
 
     start = pd.Timestamp(cfg["start"])
     end = pd.Timestamp(cfg["end"])
@@ -339,7 +348,8 @@ def main() -> None:
     weights = first / first.sum() if first.sum() > 0 else np.full(len(first), 1 / len(first))
     initial = rng.choice(geo.zones, size=int(cfg.get("n_vehicles", 200)), p=weights)
 
-    policies = ["greedy", "forecast"] if args.policy == "both" else [args.policy]
+    policies = {"both": ["greedy", "forecast"],
+                "all": ["greedy", "forecast", "marginal"]}.get(args.policy, [args.policy])
     all_records, summaries, sims = [], [], []
     for name in policies:
         policy = make_policy(name, **cfg)
