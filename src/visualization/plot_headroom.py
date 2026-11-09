@@ -188,28 +188,40 @@ def plot_headroom(
     ax2.grid(False)
     _clean_axes(ax)
 
-    # ---- 峰值标注：两个箭头指向两座"山" ---------------------------------- #
+    # ---- 峰值标注：加粗结论，两个箭头各指一座"山" ------------------------ #
     ax.annotate(
-        f"06:00–11:00 大量闲置\n峰值 {idle[i_idle_peak]:.0f} 辆，拒单几乎为 0",
+        "06:00-11:00：大量闲置\n拒单为 0",
         xy=(i_idle_peak, idle[i_idle_peak]),
-        xytext=(13.2, idle.max() * 1.06),
-        fontsize=9.8, color="#173B5C", linespacing=1.5,
-        ha="left", va="center", zorder=9,
-        arrowprops=dict(arrowstyle="-", color=IDLE_COLOR, linewidth=1.1,
-                        connectionstyle="arc3,rad=-0.16", shrinkA=2, shrinkB=4),
-        bbox=dict(boxstyle="round,pad=0.45", facecolor="#EDF4FA",
-                  edgecolor="#9CBFDD", linewidth=0.9),
+        xytext=(12.6, idle_top * 0.955),
+        fontsize=12.5, fontweight="bold", color="#12395C", linespacing=1.5,
+        ha="left", va="top", zorder=10,
+        arrowprops=dict(arrowstyle="-", color=IDLE_COLOR, linewidth=1.4,
+                        connectionstyle="arc3,rad=-0.05", shrinkA=3, shrinkB=5),
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="#E7F0F9",
+                  edgecolor="#7FA8C9", linewidth=1.2),
     )
     ax2.annotate(
-        f"00:00–01:00 极度缺车\n拒单 {reject[i_rej_peak]:.0f} 单/15min，仅 {idle[i_rej_peak]:.0f} 辆车可调",
+        "00:00-01:00：拒单激增\n仅 1 辆车可调",
         xy=(i_rej_peak, reject[i_rej_peak]),
-        xytext=(2.1, rej_top * 0.975),
-        fontsize=9.8, color="#7C2318", linespacing=1.5,
-        ha="left", va="top", zorder=9,
-        arrowprops=dict(arrowstyle="-", color=REJECT_COLOR, linewidth=1.1,
-                        connectionstyle="arc3,rad=0.12", shrinkA=2, shrinkB=4),
-        bbox=dict(boxstyle="round,pad=0.45", facecolor="#FDF2F0",
-                  edgecolor="#E0A79D", linewidth=0.9),
+        xytext=(1.7, rej_top * 0.985),
+        fontsize=12.5, fontweight="bold", color="#7C2318", linespacing=1.5,
+        ha="left", va="top", zorder=10,
+        arrowprops=dict(arrowstyle="-", color=REJECT_COLOR, linewidth=1.4,
+                        connectionstyle="arc3,rad=0.0", shrinkA=3, shrinkB=5),
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="#FCEDEA",
+                  edgecolor="#D99083", linewidth=1.2),
+    )
+
+    # ---- 结论徽标：时间互斥（放在两条曲线之间的"空谷"里） ------------------ #
+    ax.text(
+        0.420, 0.925,
+        f"时间互斥（ρ = {rho:+.2f}）",
+        transform=ax.transAxes,
+        ha="center", va="center",
+        fontsize=12.5, fontweight="bold", color="white",
+        zorder=11,
+        bbox=dict(boxstyle="round,pad=0.55", facecolor="#333B4D",
+                  edgecolor="#333B4D", linewidth=1.4),
     )
 
     # ---- 图例 ------------------------------------------------------------ #
@@ -230,9 +242,10 @@ def plot_headroom(
                  fontsize=17, fontweight="bold")
     fig.text(
         0.5, 0.885,
-        f"闲置与拒单的相关系数 ρ = {rho:+.2f}（逐小时）；全天闲置 {idle_total_h:,.0f} 车·时，"
-        f"其中仅 {wasted_share * 100:.1f}% 真的接不到单 —— 有车的地方没单，有单的地方没车。",
-        ha="center", va="center", fontsize=10.3, color="#2B4C6F",
+        f"全天闲置 {idle_total_h:,.0f} 车·时，其中仅 {wasted_share * 100:.1f}% 真的接不到单；"
+        f"闲置峰值 {idle[i_idle_peak]:.0f} 辆、拒单峰值 {reject[i_rej_peak]:.0f} 单/15min —— "
+        f"有车的地方没单，有单的地方没车。",
+        ha="center", va="center", fontsize=10.0, color="#2B4C6F",
         bbox=dict(boxstyle="round,pad=0.48", facecolor="#F3F7FB",
                   edgecolor="#C7D7E6", linewidth=0.9),
     )

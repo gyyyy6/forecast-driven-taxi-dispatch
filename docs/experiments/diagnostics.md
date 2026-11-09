@@ -127,6 +127,21 @@ python -m src.visualization.plot_headroom \
 同期拒单近乎为 0；拒单高峰 00:00–01:00 达 160 单/15min，同期只有 1 辆车可调。
 逐小时 ρ = −0.71。
 
+## 5.2 出图：覆盖空洞到最近闲车的距离（空间互斥）
+
+```bash
+python -m src.visualization.plot_hole_eta --scenario s002
+```
+
+调用 `diagnostics.coverage_holes()`：逐片找出"有需求、但 `max_wait_min` 半径内
+无任何空闲车"的区（判定与 `GreedyPolicy.assign` 一致），并对每个空洞求**最近**
+空闲车的行程时间。产出 `docs/figures/fig4_hole_eta.png` 与
+`data/processed/simulation/hole_eta_<scenario>.parquet`。
+
+s002 前 12 小时：空洞区次 3,642，其中 1,964 次发生在全城无空闲车的时刻，其余
+1,678 次有车可调但最近 ETA 中位数 **56.1 分钟**（p25 42.1 / p75 77.8），
+≤15 分钟可赶到的 **0 次**，≤45 分钟也只有 31.9%。
+
 ## 6. 快照时序自检
 
 ```python

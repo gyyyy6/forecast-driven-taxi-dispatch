@@ -344,6 +344,65 @@ def idle_car_minutes(
 
 
 # --------------------------------------------------------------------------- #
+# 2.5 覆盖空洞（"空间互斥"的那一半证据）
+# --------------------------------------------------------------------------- #
+def coverage_holes(
+    snapshots: list[dict],
+    demand: pd.DataFrame,
+    T: np.ndarray,
+    offset: int,
+    max_wait_min: float,
+    slot_min: float = 15.0,
+) -> pd.DataFrame:
+    """逐片找出"有需求、但派单半径内一辆空闲车都没有"的区。
+
+    判定与 ``GreedyPolicy.assign`` 完全一致：只要有一辆空闲车的行程时间
+    ``<= max_wait_min``，该区就不算空洞（因为请求仍然能被接走）。
+
+    对每个空洞再算 **最近空闲车的行程时间** ``eta_nearest`` —— 这才是
+    "补这个洞要多久"的真实成本，也是判断预调度可不可行的唯一依据。
+
+    返回列：``time`` / ``zone`` / ``demand`` / ``eta_nearest`` / ``n_idle``。
+    单次调用只处理"该片存在空闲车"的情形；整片没有空闲车时 ``eta_nearest``
+    为 ``inf``（物理上无车可调）。
+    """
+    if not snapshots or len(demand) == 0:
+        return pd.DataFrame()
+
+    rows: list[dict] = []
+    n_slots = len(demand)
+    for s in snapshots:
+        t = float(s["time_min"])
+        k = int(round(t / slot_min))
+        if k >= n_slots:
+            k = n_slots - 1
+        row = demand.iloc[k].to_numpy(np.float64)
+        dz = np.flatnonzero(row > 0.0)
+        if dz.size == 0:
+            continue
+        idle_mask = s["free_at"] <= t + 1e-9
+        idle_z = s["zone"][idle_mask]
+        n_idle = int(idle_mask.sum())
+        if n_idle == 0:
+            for j in dz:
+                rows.append({"time": t, "zone": int(j + offset),
+                             "demand": float(row[j]),
+                             "eta_nearest": float("inf"), "n_idle": 0})
+            continue
+
+        M = T[np.ix_(idle_z - offset, dz - offset)]      # (n_idle, n_demand_zone)
+        covered = (M <= max_wait_min).any(axis=0)
+        if covered.all():
+            continue
+        nearest = M.min(axis=0)
+        for j, cov, eta in zip(dz[~covered], covered[~covered], nearest[~covered]):
+            rows.append({"time": t, "zone": int(j + offset),
+                         "demand": float(row[j]),
+                         "eta_nearest": float(eta), "n_idle": n_idle})
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------------------------------- #
 # 3. Oracle 上界
 # --------------------------------------------------------------------------- #
 def _edge_weight(eta: float, slot_min: float, service_min: float) -> float:
