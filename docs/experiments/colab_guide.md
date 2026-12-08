@@ -4,21 +4,24 @@
 > 对应 `docs/review_response.md` 的 §2.1（邻接矩阵 bug）、§2.4（STGCN 结构）、
 > §4.2（slot96 + 空间特征）、§4.3（可复现性）。
 
-## 0. 需要上传的两个文件
+## 0. 零上传：只需要一个笔记本
 
-| 文件 | 大小 | 说明 |
-| --- | --- | --- |
-| `notebooks/colab_stgnn_full.ipynb` | 8 KB | 直接拖进 Colab 打开 |
-| `colab_bundle.zip` | 37.9 MB | 代码 + 数据（已含 `features_spatial.parquet` 与三个邻接矩阵） |
+| 文件 | 说明 |
+| --- | --- |
+| `notebooks/colab_stgnn_full.ipynb` | 拖进 Colab 直接跑，**不需要上传任何数据** |
 
-`colab_bundle.zip` 里刻意不放 `data/raw`（455 MB 原始订单）和 `models/`，
-因为训练只需要聚合后的面板与特征张量。这样上传一次就够，且不依赖 GitHub 克隆。
+数据从公开仓库拉取。`data/release_2023-01/` 里已入库：面板、特征长表、
+质心表，以及三个各 277 KB 的邻接矩阵。唯一没入库的 53 MB `feature_tensor.npy`
+由 `notebooks/colab_setup.py` 在 Colab 上从面板确定性重建（约 40 秒）。
+
+> 备选：若网络无法访问 GitHub，可用 `colab_bundle.zip`（37.9 MB，代码+数据全带）
+> 走上传路线，第 2 单元换成解压即可。
 
 ## 1. 一次性准备
 
 1. 打开 https://colab.research.google.com → 「上传」→ 选 `.ipynb`
 2. 菜单「运行时 → 更改运行时类型」→ 硬件加速器选 **T4 GPU**
-3. 按笔记本单元顺序跑；第 4 单元是**冒烟测试，必须通过再往下**
+3. 顺序跑单元；第 3 单元是**冒烟测试，必须通过再往下**
 
 ## 2. 六个运行各自在回答什么
 
@@ -55,7 +58,7 @@
 
 ## 3. 跑完回传
 
-第 7 单元会自动下载两个 zip：
+第 6 单元会自动下载两个 zip：
 
 - `stgnn_results.zip`：`summary.md`（对比表 + 关键差值）+ 每次运行的
   `metrics.json` / `run.json` / `adjacency.npy`
@@ -67,7 +70,7 @@
 ## 4. 断线了怎么办
 
 每次运行结束就落一份 `colab_results/<tag>_metrics.json`，所以已完成的部分不会丢。
-重连后跳过第 2~4 单元（数据还在 `/content/project`），直接补跑缺的：
+重连后跳过第 2 单元（数据还在 `/content/forecast-driven-taxi-dispatch`），直接补跑缺的：
 
 ```bash
 python notebooks/colab_stgnn_runner.py --runs r4_struct
@@ -84,10 +87,11 @@ python notebooks/colab_stgnn_runner.py --runs r0_legacy,r1_bugfix,r4_struct
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `cuda False` | 运行时类型还是 CPU | 改成 T4，重跑第 1 单元 |
-| `邻接矩阵形状与区域数不符` | 解包不完整 | 重跑第 2 单元 |
+| `邻接矩阵形状与区域数不符` | 准备没跑完 | 重跑第 2 单元 |
 | `特征表缺少 ['slot_sin']` | CV 用了旧特征表 | 加 `--features data/processed/features_spatial.parquet` |
 | `r3_det_a` 与 `b` 的 MAE 不同 | 确定性未生效 | 检查 `run.json` 里 `cublas_workspace_config` 是否为 `:4096:8` |
 | 显存不足 | batch 32 太大 | 加 `--batch-size 16` |
+| `找不到 data/release_2023-01` | clone 不完整 | 重新 clone，确认仓库含 `data/release_2023-01/` |
 
 ## 6. 本机侧已完成（无需 GPU）
 
