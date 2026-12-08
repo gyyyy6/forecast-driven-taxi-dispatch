@@ -43,6 +43,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--learning-rate", type=float, default=None)
     p.add_argument("--num-leaves", type=int, default=None)
     p.add_argument("--tag", default=None, help="实验标签，默认时间戳")
+    p.add_argument("--feature-list", default=None,
+                   help="替代的特征清单 JSON（默认 cfg.paths.feature_list）")
+    p.add_argument("--drop-warmup", action="store_true",
+                   help="训练集丢弃暖机期行（任一滞后/滚动列缺失的行），"
+                        "避免 lag_672 的缺失分支在测试期永不触发")
     return p.parse_args()
 
 
@@ -62,7 +67,7 @@ def main() -> None:
         lcfg["num_leaves"] = args.num_leaves
 
     features_path = resolve(args.features or cfg["paths"]["features"])
-    feature_list_path = resolve(cfg["paths"]["feature_list"])
+    feature_list_path = resolve(args.feature_list or cfg["paths"]["feature_list"])
     if not features_path.exists():
         raise FileNotFoundError(f"特征表不存在: {features_path}，请先运行 build_features.py")
     if not feature_list_path.exists():
@@ -86,6 +91,20 @@ def main() -> None:
     train_mask = df["timestamp"] < train_end
     val_mask = (df["timestamp"] >= train_end) & (df["timestamp"] < val_end)
     test_mask = df["timestamp"] >= val_end
+
+    if args.drop_warmup or lcfg.get("drop_warmup", False):
+        # lag_672 需要 7 天暖机：训练集首周该列为 NaN，LightGBM 会学到一个
+        # "缺失"分支，而验证/测试期没有缺失值，该分支永不触发（训练-推理分布不一致）。
+        # 这里把暖机期整行从**训练集**移除，验证/测试集不受影响。
+        warm_cols = [c for c in feature_cols if c.startswith(("lag_", "roll_mean_"))]
+        warm = df[warm_cols].isna().any(axis=1)
+        before = int(train_mask.sum())
+        train_mask = train_mask & ~warm
+        log.info(
+            "丢弃暖机期训练行：%d -> %d（-%.1f%%）；验证/测试集未改动",
+            before, int(train_mask.sum()), 100 * (1 - train_mask.sum() / max(before, 1)),
+        )
+
     log.info("时间切分: train < %s | val < %s | test >= %s", train_end, val_end, val_end)
     log.info("行数: train=%d, val=%d, test=%d", train_mask.sum(), val_mask.sum(), test_mask.sum())
 

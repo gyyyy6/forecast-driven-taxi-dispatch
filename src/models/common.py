@@ -31,18 +31,29 @@ def time_split_bounds(
 
 
 def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """回归指标。
+
+    单位约定（2026-12 统一）：**所有比率型指标一律返回分数（0~1）**，
+    需要百分比时用同名的 ``*_pct`` 字段，避免报告里把 0.157 写成 15.7%
+    或把 15.7 当成 15.7 倍的混用。历史 JSON 里 ``smape`` 曾是百分数，
+    本次改为分数并保留 ``smape_pct``；``wape`` 语义未变。
+    """
     y_true = np.asarray(y_true, dtype=np.float64)
     y_pred = np.asarray(y_pred, dtype=np.float64)
     err = y_pred - y_true
     abs_err = np.abs(err)
     denom = np.abs(y_true).sum()
+    wape = float(abs_err.sum() / denom) if denom > 0 else float("nan")
+    smape = float(
+        np.mean(2 * abs_err / (np.abs(y_true) + np.abs(y_pred) + 1e-8))
+    )
     return {
         "mae": float(abs_err.mean()),
         "rmse": float(np.sqrt(np.mean(err**2))),
-        "wape": float(abs_err.sum() / denom) if denom > 0 else float("nan"),
-        "smape": float(
-            np.mean(2 * abs_err / (np.abs(y_true) + np.abs(y_pred) + 1e-8)) * 100
-        ),
+        "wape": wape,
+        "wape_pct": wape * 100.0,
+        "smape": smape,
+        "smape_pct": smape * 100.0,
         "n": int(len(y_true)),
     }
 

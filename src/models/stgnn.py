@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,15 @@ from src.features.graph import (
     build_centroid_adjacency,
     row_normalize,
 )
+
+log = logging.getLogger(__name__)
+
+
+def is_row_stochastic(adj: np.ndarray, tol: float = 1e-3) -> bool:
+    """判断矩阵是否已行归一化（每行权重和 ≈ 1）。"""
+    a = np.asarray(adj, dtype=np.float64)
+    row_sums = a.sum(axis=1)
+    return bool(np.all(np.abs(row_sums - 1.0) <= tol))
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +72,15 @@ def load_or_build_adjacency(
     centroids_path: str | Path,
     zones: np.ndarray,
 ) -> tuple[np.ndarray, str]:
+    """读取或现场构建邻接矩阵，保证两条路径返回**同一口径**的图。
+
+    修复（2026-12）：``build_graph.py`` 落盘的矩阵已经是行归一化后的
+    （meta 里 ``preprocessed=True``），此前这里无条件再调一次
+    ``row_normalize``，会把自环从 1/(1+k) 覆盖成 1、再做一次行和归一，
+    导致"从 .npy 加载"与"用质心现场构建"得到两个不同的图
+    （实测自环权重 0.296 → 0.595，邻域聚合 0.704 → 0.405）。
+    现在先检查行和：已归一化则直接使用，否则才补做一次并告警。
+    """
     adjacency_path = Path(adjacency_path)
     if adjacency_path.exists():
         adj = _load_adjacency_file(adjacency_path)
@@ -69,7 +88,14 @@ def load_or_build_adjacency(
             raise ValueError(
                 f"邻接矩阵形状 {adj.shape} 与区域数 {len(zones)} 不符: {adjacency_path}"
             )
-        return row_normalize(adj), f"loaded:{adjacency_path}"
+        if is_row_stochastic(adj):
+            return adj, f"loaded:{adjacency_path}"
+        log.warning(
+            "邻接矩阵 %s 未行归一化（行和 %.4f~%.4f），补做一次 row_normalize；"
+            "建议用 build_graph.py 重新生成以保证口径一致",
+            adjacency_path, adj.sum(axis=1).min(), adj.sum(axis=1).max(),
+        )
+        return row_normalize(adj), f"loaded+normalized:{adjacency_path}"
 
     if Path(centroids_path).exists():
         adj = build_adjacency_from_centroids(centroids_path, zones)

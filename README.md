@@ -217,6 +217,9 @@ python -m src.visualization.plot_feasible_region # fig5 四条件可行域
 | 闲置与缺口是否错峰 | `plot_headroom` | `fig3`，逐时 ρ = −0.71 |
 | 空洞到底多远 | `plot_hole_eta` | `fig4`，中位 56.1 min |
 | 四条件能否同时成立 | `plot_feasible_region` | `fig5`，交集 0 / 24 小时 |
+| 提升是真是假（单窗口噪声） | `cv_eval` | 折间 std 0.278 MAE vs 种子噪声 0.005 |
+| 预测做到零误差还亏不亏 | `experiment_signal` | oracle 仍 −0.26pp（s002） |
+| A6/A7 的维度混淆 | `run_calendar_sweep` | 日历单列平均 Δ vs zone_id 单列 Δ |
 
 注意事项（踩过的坑，务必遵守）：
 
