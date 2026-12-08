@@ -82,6 +82,37 @@ python notebooks/colab_stgnn_runner.py --runs r4_struct
 python notebooks/colab_stgnn_runner.py --runs r0_legacy,r1_bugfix,r4_struct
 ```
 
+## 4.5 一条命令跑完（推荐，2026-12-08 起）
+
+分单元手动跑有个致命问题：**免费版 Colab 空闲约 90 分钟就回收虚拟机，
+磁盘上的一切消失**。2026-12-08 已经因此整批丢掉一次结果
+（STGCN 15 min + CV 30 min 全部白跑，`repo 存在: False`）。
+
+改用 `notebooks/colab_run_all.py`，它在每个阶段结束后立刻把产物 copytree 到 Drive：
+
+```python
+from google.colab import drive
+drive.mount('/content/drive')
+
+!rm -rf /content/forecast-driven-taxi-dispatch
+!git clone -q https://github.com/gyyyy6/forecast-driven-taxi-dispatch.git /content/forecast-driven-taxi-dispatch
+%cd /content/forecast-driven-taxi-dispatch
+!pip -q install "pyyaml>=6.0" "lightgbm>=4.3" 2>&1 | tail -2
+!python notebooks/colab_run_all.py --drive-dir /content/drive/MyDrive/hvfhv_results
+```
+
+- 阶段可拆：`--only stgnn` / `--only cv`；已有产物自动跳过，`--force` 强制重跑
+- 断了重连后直接重跑同一条命令，已完成的阶段会打印 `[skip]`
+- 产物落在 `MyDrive/hvfhv_results/{stgnn_results,cv_results}/`，从 Drive 网页下载
+
+## 4.6 已修的坑：zip 自包含导致"卡在打包"
+
+旧版 `colab_stgnn_runner.py` 把 zip 写到 `colab_results/` 里面，
+而 `shutil.make_archive` 是 `os.walk` 边遍历边写——目标 zip 会把自己也收进去
+并持续增长，表现为"表格已经打印完，但单元格一直不结束"（实测卡了 4 分钟以上）。
+
+现在 zip 写到 `OUT.parent`，并新增 `--no-zip` 交给调用方统一打包。
+
 ## 5. 常见故障
 
 | 现象 | 原因 | 处理 |
@@ -92,6 +123,8 @@ python notebooks/colab_stgnn_runner.py --runs r0_legacy,r1_bugfix,r4_struct
 | `r3_det_a` 与 `b` 的 MAE 不同 | 确定性未生效 | 检查 `run.json` 里 `cublas_workspace_config` 是否为 `:4096:8` |
 | 显存不足 | batch 32 太大 | 加 `--batch-size 16` |
 | `找不到 data/release_2023-01` | clone 不完整 | 重新 clone，确认仓库含 `data/release_2023-01/` |
+| 表格已打印但单元格不结束 | zip 自包含（已修） | 拉最新代码；或加 `--no-zip` |
+| 重连后 `repo 存在: False` | 空闲 90 分钟被回收 | 用 §4.5 的一条命令重跑，产物落 Drive |
 
 ## 6. 本机侧已完成（无需 GPU）
 

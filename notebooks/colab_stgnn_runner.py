@@ -206,6 +206,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--out-dir", default=None)
+    p.add_argument("--no-zip", action="store_true", help="不打包（由调用方负责）")
     args = p.parse_args()
 
     global OUT
@@ -236,9 +237,12 @@ def main() -> None:
     rows = [run_one(t, epochs, patience, args.seed, args.batch_size) for t in tags]
     write_summary(rows)
 
-    # 打包，方便从 Colab 下载
-    if not args.smoke:
-        zip_base = str(OUT / "stgnn_colab_results")
+    # 打包，方便从 Colab 下载。
+    # 注意：zip 必须写到 OUT 之外。shutil.make_archive 用 os.walk 边遍历边写，
+    # 如果目标 zip 落在被压缩的目录里，它会把自己也收进去并持续增长——
+    # 2026-12-08 在 Colab 上"卡在打包 4 分钟"就是这个原因。
+    if not args.smoke and not args.no_zip:
+        zip_base = str(OUT.parent / "stgnn_results")
         shutil.make_archive(zip_base, "zip", OUT)
         print(f"\n打包完成: {zip_base}.zip")
 
