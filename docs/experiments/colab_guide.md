@@ -88,22 +88,24 @@ python notebooks/colab_stgnn_runner.py --runs r0_legacy,r1_bugfix,r4_struct
 磁盘上的一切消失**。2026-12-08 已经因此整批丢掉一次结果
 （STGCN 15 min + CV 30 min 全部白跑，`repo 存在: False`）。
 
-改用 `notebooks/colab_run_all.py`，它在每个阶段结束后立刻把产物 copytree 到 Drive：
+`notebooks/colab_run_all.py` 把流程切成三段，**每段结束立刻打包下载 + 打印数字摘要**，
+不依赖任何云盘（Drive 授权在部分环境拿不到）：
 
 ```python
-from google.colab import drive
-drive.mount('/content/drive')
-
 !rm -rf /content/forecast-driven-taxi-dispatch
 !git clone -q https://github.com/gyyyy6/forecast-driven-taxi-dispatch.git /content/forecast-driven-taxi-dispatch
 %cd /content/forecast-driven-taxi-dispatch
 !pip -q install "pyyaml>=6.0" "lightgbm>=4.3" 2>&1 | tail -2
-!python notebooks/colab_run_all.py --drive-dir /content/drive/MyDrive/hvfhv_results
+%run notebooks/colab_run_all.py --download
 ```
 
+- **必须用 `%run` 不能用 `!python`**：`files.download()` 依赖内核与前端的 comm 通道，
+  子进程里没有，会静默失败
 - 阶段可拆：`--only stgnn` / `--only cv`；已有产物自动跳过，`--force` 强制重跑
-- 断了重连后直接重跑同一条命令，已完成的阶段会打印 `[skip]`
-- 产物落在 `MyDrive/hvfhv_results/{stgnn_results,cv_results}/`，从 Drive 网页下载
+- 断了重连后重跑同一条命令，已完成的阶段会打印 `[skip]`，不用重跑
+- 每段结束会打印 `----- 结果摘要 -----` 的 JSON（同时写入 `/content/results_digest.json`），
+  即使 zip 丢了，关键数字仍在输出里可复制
+- 想要 Drive 备份就加 `--drive-dir /content/drive/MyDrive/hvfhv_results`（可选）
 
 ## 4.6 已修的坑：zip 自包含导致"卡在打包"
 
