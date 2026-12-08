@@ -1,0 +1,28 @@
+{
+  "tag": "r1_bugfix",
+  "seed": 42,
+  "determinism": {
+    "seed": 42,
+    "deterministic": true,
+    "cudnn_deterministic": true,
+    "cudnn_benchmark": false,
+    "cublas_workspace_config": ":4096:8"
+  },
+  "adjacency_path": "/content/forecast-driven-taxi-dispatch/data/processed/adjacency.npy",
+  "adjacency_src": "loaded:/content/forecast-driven-taxi-dispatch/data/processed/adjacency.npy",
+  "causal": false,
+  "head_mode": "last",
+  "node_emb_dim": 0,
+  "epochs": 100,
+  "epochs_run": 46,
+  "patience": 10,
+  "batch_size": 32,
+  "hidden_channels": 64,
+  "seq_len": 12,
+  "lr": 0.001,
+  "torch": "2.14.1+cu130",
+  "device": "cuda",
+  "cuda": "Tesla T4",
+  "panel": "/content/forecast-driven-taxi-dispatch/data/processed/demand_panel.parquet",
+  "feature_tensor": "/content/forecast-driven-taxi-dispatch/data/processed/feature_tensor.npy"
+}

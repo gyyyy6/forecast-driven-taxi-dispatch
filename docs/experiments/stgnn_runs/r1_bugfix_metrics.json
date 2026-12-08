@@ -1,0 +1,51 @@
+{
+  "model": "stgnn",
+  "tag": "r1_bugfix",
+  "trained_at": "2026-12-08T07:26:25",
+  "best_val_mae_norm": 0.4008698002530148,
+  "best_epoch": 36,
+  "epochs_run": 46,
+  "params": {
+    "seq_len": 12,
+    "pred_len": 1,
+    "batch_size": 32,
+    "hidden_channels": 64,
+    "epochs": 100,
+    "lr": 0.001,
+    "weight_decay": 0.0001,
+    "in_features": 17,
+    "causal": false,
+    "head_mode": "last",
+    "node_emb_dim": 0
+  },
+  "determinism": {
+    "seed": 42,
+    "deterministic": true,
+    "cudnn_deterministic": true,
+    "cudnn_benchmark": false,
+    "cublas_workspace_config": ":4096:8"
+  },
+  "n_parameters": 34497,
+  "input": "features",
+  "n_features": 17,
+  "feature_tensor": "/content/forecast-driven-taxi-dispatch/data/processed/feature_tensor.npy",
+  "adjacency": "loaded:/content/forecast-driven-taxi-dispatch/data/processed/adjacency.npy",
+  "adjacency_diag": {
+    "self_loop_mean": 0.5019011497497559,
+    "row_sum_min": 0.9999997615814209,
+    "row_sum_max": 1.000000238418579
+  },
+  "split": {
+    "train_end": "2023-01-22 16:45:00",
+    "val_end": "2023-01-27 08:15:00"
+  },
+  "metrics": {
+    "mae": 5.116147168366797,
+    "rmse": 11.262965602449373,
+    "wape": 0.1998057873711453,
+    "wape_pct": 19.98057873711453,
+    "smape": 0.3823677895687311,
+    "smape_pct": 38.23677895687311,
+    "n": 117561
+  }
+}
