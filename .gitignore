@@ -40,5 +40,10 @@ Thumbs.db
 *.tmp
 *.bak
 *.swp
+
+# ---------- Colab 训练包与产物（体积大、可重建）----------
+colab_bundle.zip
+colab_results/
+colab_results_smoke/
 # ---------- 本地工作区（会话/记忆，非代码） ----------
 .workbuddy/

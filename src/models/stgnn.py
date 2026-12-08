@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +38,37 @@ def is_row_stochastic(adj: np.ndarray, tol: float = 1e-3) -> bool:
     a = np.asarray(adj, dtype=np.float64)
     row_sums = a.sum(axis=1)
     return bool(np.all(np.abs(row_sums - 1.0) <= tol))
+
+
+def set_determinism(seed: int = 42, strict: bool = True) -> dict:
+    """固定所有随机源，返回生效的确定性配置（写进 metrics 便于审计）。
+
+    ``CUBLAS_WORKSPACE_CONFIG`` 必须在任何 CUDA 算子之前设置，因此这里用
+    ``os.environ`` 而不是 torch API。``warn_only=True`` 是刻意的：少数
+    scatter/atomic 算子在 CUDA 上无确定性实现，硬失败会让训练直接跑不起来，
+    警告至少能在日志里留下痕迹。
+    """
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    if strict:
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+        except TypeError:  # torch < 1.11
+            torch.use_deterministic_algorithms(True)
+    return {
+        "seed": int(seed),
+        "deterministic": bool(strict),
+        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+        "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -286,10 +319,29 @@ class GraphConv(nn.Module):
 
 
 class STBlock(nn.Module):
-    def __init__(self, c_in: int, c_out: int, kernel_size: int = 3, dropout: float = 0.1):
+    """时空块：图卷积（空间）+ 一维时间卷积。
+
+    ``causal=True`` 时把时间卷积改成**因果**：左侧 padding = kernel_size-1，
+    输出位置 t 只依赖输入 ≤ t。旧实现的 ``padding=kernel_size//2`` 是"same"
+    卷积，会看到未来一帧——对 15 分钟粒度的短期预测相当于偷看答案。
+    """
+
+    def __init__(
+        self,
+        c_in: int,
+        c_out: int,
+        kernel_size: int = 3,
+        dropout: float = 0.1,
+        causal: bool = False,
+    ):
         super().__init__()
+        self.kernel_size = int(kernel_size)
+        self.causal = bool(causal)
         self.gc = GraphConv(c_in, c_out)
-        self.tconv = nn.Conv2d(c_out, c_out, kernel_size=(kernel_size, 1), padding=(kernel_size // 2, 0))
+        pad = 0 if self.causal else self.kernel_size // 2
+        self.tconv = nn.Conv2d(
+            c_out, c_out, kernel_size=(self.kernel_size, 1), padding=(pad, 0)
+        )
         self.norm = nn.LayerNorm(c_out)
         self.dropout = nn.Dropout(dropout)
         self.residual = nn.Linear(c_in, c_out) if c_in != c_out else nn.Identity()
@@ -297,6 +349,9 @@ class STBlock(nn.Module):
     def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
         h = F.relu(self.gc(x, adj))
         h = h.permute(0, 3, 1, 2)  # [B, C, T, N]
+        if self.causal:
+            # 只在时间轴左侧补 kernel_size-1 帧，右侧不补 → 输出长度仍为 T
+            h = F.pad(h, (0, 0, self.kernel_size - 1, 0))
         h = self.tconv(h)
         h = h.permute(0, 2, 3, 1)  # [B, T, N, C]
         h = self.norm(h)
@@ -305,6 +360,18 @@ class STBlock(nn.Module):
 
 
 class STGCN(nn.Module):
+    """轻量时空图卷积。
+
+    三个开关对应外部评审指出的三个结构问题（默认关闭 = 旧行为可复现）：
+
+    - ``causal``：时间卷积是否因果（默认 False 保持旧结果可比）；
+    - ``head_mode``：读出方式。``last`` 只取末帧（旧行为，末帧容易被 padding
+      污染）；``mean`` 对输入窗口做均值池化；``concat`` 拼接末帧与均值，
+      表达能力最强，参数量只多一倍；
+    - ``node_emb_dim``：可学习节点嵌入维度。纯 GCN 没有节点身份，263 个区
+      只能靠邻居结构区分；加一列可学习嵌入（263×d）成本极小。
+    """
+
     def __init__(
         self,
         n_zones: int,
@@ -314,11 +381,24 @@ class STGCN(nn.Module):
         kernel_size: int = 3,
         dropout: float = 0.1,
         in_features: int = 1,
+        causal: bool = False,
+        head_mode: str = "last",
+        node_emb_dim: int = 0,
     ):
         super().__init__()
+        if head_mode not in {"last", "mean", "concat"}:
+            raise ValueError(f"head_mode 必须是 last/mean/concat，实际 {head_mode}")
         self.pred_len = pred_len
         self.in_features = int(in_features)
-        self.input_proj = nn.Linear(self.in_features, hidden_channels)
+        self.causal = bool(causal)
+        self.head_mode = head_mode
+        self.node_emb_dim = int(node_emb_dim)
+
+        self.input_proj = nn.Linear(self.in_features + self.node_emb_dim, hidden_channels)
+        if self.node_emb_dim > 0:
+            self.node_emb = nn.Parameter(torch.zeros(n_zones, self.node_emb_dim))
+            nn.init.normal_(self.node_emb, std=0.02)
+
         self.blocks = nn.ModuleList(
             [
                 STBlock(
@@ -326,11 +406,13 @@ class STGCN(nn.Module):
                     hidden_channels,
                     kernel_size=kernel_size,
                     dropout=dropout,
+                    causal=self.causal,
                 )
                 for _ in range(num_layers)
             ]
         )
-        self.head = nn.Linear(hidden_channels, pred_len)
+        head_in = hidden_channels * 2 if head_mode == "concat" else hidden_channels
+        self.head = nn.Linear(head_in, pred_len)
         self.n_zones = n_zones
 
     def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
@@ -343,12 +425,22 @@ class STGCN(nn.Module):
             raise ValueError(
                 f"输入特征数 {x.shape[-1]} 与模型 in_features={self.in_features} 不一致"
             )
+        if self.node_emb_dim > 0:
+            emb = self.node_emb.unsqueeze(0).unsqueeze(0)  # [1,1,N,d]
+            emb = emb.expand(x.shape[0], x.shape[1], -1, -1)
+            x = torch.cat([x, emb], dim=-1)
+
         h = self.input_proj(x)
         for block in self.blocks:
             h = block(h, adj)
-        # 用最后一个时间片的表示预测未来
-        out = self.head(h[:, -1])  # [B, N, pred_len]
-        return out
+
+        if self.head_mode == "last":
+            out = self.head(h[:, -1])
+        elif self.head_mode == "mean":
+            out = self.head(h.mean(dim=1))
+        else:  # concat
+            out = self.head(torch.cat([h[:, -1], h.mean(dim=1)], dim=-1))
+        return out  # [B, N, pred_len]
 
 
 @torch.no_grad()

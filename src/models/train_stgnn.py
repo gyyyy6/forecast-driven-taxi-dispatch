@@ -55,6 +55,7 @@ from src.models.stgnn import (
     load_or_build_adjacency,
     load_zone_matrix,
     predict_matrix,
+    set_determinism,
     split_indices,
     window_starts,
 )
@@ -68,12 +69,26 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--panel", default=None)
     p.add_argument("--features", default=None, help="特征张量 .npy；默认读取 paths.feature_tensor")
     p.add_argument("--no-features", action="store_true", help="只用 demand，不使用多变量张量")
+    p.add_argument("--adjacency", default=None, help="覆盖 paths.adjacency（用于对照不同图）")
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--seq-len", type=int, default=None)
     p.add_argument("--hidden", type=int, default=None)
     p.add_argument("--device", default=None)
     p.add_argument("--tag", default=None)
+    # ---- 复现性（评审 §4.3）----
+    p.add_argument("--seed", type=int, default=None, help="随机种子；默认取 project.seed")
+    p.add_argument("--no-deterministic", action="store_true", help="关闭确定性算法（更快，但不可复现）")
+    p.add_argument("--patience", type=int, default=0,
+                   help="验证集早停轮数；0 = 关闭（跑满 epochs）。Colab 建议 10")
+    # ---- 结构修正（评审 §2.4）----
+    p.add_argument("--causal", action="store_true", help="时间卷积改因果（左侧 padding）")
+    p.add_argument("--head-mode", choices=["last", "mean", "concat"], default="last",
+                   help="读出方式：last=旧行为，mean=窗口均值，concat=末帧+均值")
+    p.add_argument("--node-emb", type=int, default=0, help="可学习节点嵌入维度，0=关闭")
+    # ---- 产物 ----
+    p.add_argument("--artifact-dir", default=None,
+                   help="把邻接矩阵/配置/指标额外落一份到该目录，便于跨机器比对")
     p.add_argument("--tensorboard", dest="tensorboard", action="store_true", default=None)
     p.add_argument("--no-tensorboard", dest="tensorboard", action="store_false")
     p.add_argument("--log-dir", default=None)
@@ -143,6 +158,10 @@ def main() -> None:
     mcfg = dict(cfg.get("stgnn", {}))
     scfg = cfg.get("split", {})
 
+    seed = int(args.seed if args.seed is not None else cfg.get("project", {}).get("seed", 42))
+    det_info = set_determinism(seed, strict=not args.no_deterministic)
+    log.info("确定性配置: %s", det_info)
+
     seq_len = int(args.seq_len or mcfg.get("seq_len", 12))
     pred_len = int(mcfg.get("pred_len", 1))
     batch_size = int(args.batch_size or mcfg.get("batch_size", 16))
@@ -199,10 +218,12 @@ def main() -> None:
     else:
         log.info("输入: 仅 demand, shape=%s, 内部广播为 [B,%d,%d,1]", zm.values.shape, seq_len, n_zones)
 
+    adj_path = args.adjacency or cfg["paths"]["adjacency"]
     adj, adj_src = load_or_build_adjacency(
-        cfg["paths"]["adjacency"], cfg["paths"]["zone_centroids"], zm.zones
+        adj_path, cfg["paths"]["zone_centroids"], zm.zones
     )
-    log.info("邻接矩阵: %s, shape=%s", adj_src, adj.shape)
+    log.info("邻接矩阵: %s, shape=%s, 自环权重=%.4f",
+             adj_src, adj.shape, float(np.diag(adj).mean()))
     if adj_src == "identity_fallback":
         log.warning("未找到质心/邻接文件，使用单位矩阵；空间建模能力退化为逐区域模型")
 
@@ -236,11 +257,17 @@ def main() -> None:
         kernel_size=mcfg.get("kernel_size", 3),
         dropout=mcfg.get("dropout", 0.1),
         in_features=in_features,
+        causal=bool(args.causal),
+        head_mode=args.head_mode,
+        node_emb_dim=int(args.node_emb),
     ).to(device)
     model._adj = torch.from_numpy(adj).to(device)  # type: ignore[attr-defined]
 
     n_params = sum(p.numel() for p in model.parameters())
-    log.info("模型参数量: %.2f K, device=%s, in_features=%d", n_params / 1e3, device, in_features)
+    log.info(
+        "模型参数量: %.2f K, device=%s, in_features=%d, causal=%s, head=%s, node_emb=%d",
+        n_params / 1e3, device, in_features, args.causal, args.head_mode, args.node_emb,
+    )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=5)
@@ -249,6 +276,9 @@ def main() -> None:
     tag = args.tag or datetime.now().strftime("%Y%m%d_%H%M%S")
     best_path = model_dir / f"stgnn_{tag}_best.pt"
     best_val = float("inf")
+    best_epoch = 0
+    bad_epochs = 0
+    patience = max(0, int(args.patience))
     history: list[dict] = []
 
     # ---- 可选 TensorBoard ----
@@ -309,6 +339,8 @@ def main() -> None:
 
         if val_mae < best_val:
             best_val = val_mae
+            best_epoch = epoch
+            bad_epochs = 0
             torch.save(
                 {
                     "state_dict": model.state_dict(),
@@ -321,6 +353,10 @@ def main() -> None:
                         "dropout": mcfg.get("dropout", 0.1),
                         "seq_len": seq_len,
                         "in_features": in_features,
+                        # 结构开关：predict.py 靠这三项重建模型，旧 checkpoint 缺省即旧行为
+                        "causal": bool(args.causal),
+                        "head_mode": args.head_mode,
+                        "node_emb_dim": int(args.node_emb),
                         "feature_tensor": str(feature_path) if use_features else None,
                     },
                     "mean": mean,
@@ -328,10 +364,17 @@ def main() -> None:
                     "zones": zm.zones,
                     "adjacency": adj,
                     "split": {"train_end": str(train_end), "val_end": str(val_end)},
+                    "determinism": det_info,
                 },
                 best_path,
             )
             log.info("  ↳ 保存最佳模型 %s", best_path)
+        else:
+            bad_epochs += 1
+            if patience and bad_epochs >= patience:
+                log.info("早停：验证集 %d 轮未改善（最佳 epoch %d, val_MAE %.4f）",
+                         patience, best_epoch, best_val)
+                break
 
     # ---- 测试集评估 + 标准预测输出 ----
     metrics: dict[str, float] = {}
@@ -374,6 +417,8 @@ def main() -> None:
         "tag": tag,
         "trained_at": datetime.now().isoformat(timespec="seconds"),
         "best_val_mae_norm": float(best_val),
+        "best_epoch": int(best_epoch),
+        "epochs_run": len(history),
         "params": {
             "seq_len": seq_len,
             "pred_len": pred_len,
@@ -383,12 +428,21 @@ def main() -> None:
             "lr": lr,
             "weight_decay": weight_decay,
             "in_features": in_features,
+            "causal": bool(args.causal),
+            "head_mode": args.head_mode,
+            "node_emb_dim": int(args.node_emb),
         },
+        "determinism": det_info,
         "n_parameters": int(n_params),
         "input": "features" if use_features else "demand",
         "n_features": int(in_features),
         "feature_tensor": str(feature_path) if use_features else None,
         "adjacency": adj_src,
+        "adjacency_diag": {
+            "self_loop_mean": float(np.diag(adj).mean()),
+            "row_sum_min": float(adj.sum(axis=1).min()),
+            "row_sum_max": float(adj.sum(axis=1).max()),
+        },
         "split": {"train_end": str(train_end), "val_end": str(val_end)},
         "metrics": metrics,
         "history": history,
@@ -396,6 +450,41 @@ def main() -> None:
     save_json(meta, model_dir / f"stgnn_{tag}.metrics.json")
     if not args.no_canonical:
         save_json(meta, model_dir / "stgnn_latest.metrics.json")
+
+    # ---- 额外产物：跨机器比对用（Colab 跑完直接回传这个目录）----
+    if args.artifact_dir:
+        adir = ensure_dir(resolve(args.artifact_dir))
+        np.save(adir / f"{tag}_adjacency.npy", adj, allow_pickle=False)
+        save_json(
+            {k: v for k, v in meta.items() if k != "history"},
+            adir / f"{tag}_metrics.json",
+        )
+        save_json(
+            {
+                "tag": tag,
+                "seed": seed,
+                "determinism": det_info,
+                "adjacency_path": str(adj_path),
+                "adjacency_src": adj_src,
+                "causal": bool(args.causal),
+                "head_mode": args.head_mode,
+                "node_emb_dim": int(args.node_emb),
+                "epochs": epochs,
+                "epochs_run": len(history),
+                "patience": patience,
+                "batch_size": batch_size,
+                "hidden_channels": hidden,
+                "seq_len": seq_len,
+                "lr": lr,
+                "torch": torch.__version__,
+                "device": str(device),
+                "cuda": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+                "panel": str(panel_path),
+                "feature_tensor": str(feature_path) if use_features else None,
+            },
+            adir / f"{tag}_run.json",
+        )
+        log.info("产物目录 -> %s", adir)
 
     hist_df = pd.DataFrame(history)
     hist_df.to_parquet(model_dir / f"stgnn_{tag}_history.parquet", index=False)

@@ -88,6 +88,10 @@ def predict_stgnn(cfg: dict, split: str) -> pd.DataFrame:
         kernel_size=mcfg["kernel_size"],
         dropout=mcfg.get("dropout", 0.1),
         in_features=in_features,
+        # 旧 checkpoint 没有这三项 → 取默认值，等价于旧行为
+        causal=bool(mcfg.get("causal", False)),
+        head_mode=mcfg.get("head_mode", "last"),
+        node_emb_dim=int(mcfg.get("node_emb_dim", 0)),
     ).to(device)
     model.load_state_dict(ckpt["state_dict"])
     model._adj = torch.from_numpy(ckpt["adjacency"].astype(np.float32)).to(device)  # type: ignore[attr-defined]

@@ -50,12 +50,27 @@ log = make_logger("cv_eval")
 CALENDAR = ["hour", "minute", "dow", "is_weekend", "is_holiday",
             "hour_sin", "hour_cos", "dow_sin", "dow_cos"]
 
+# slot96 与空间特征（由 src/features/build_spatial_features.py 生成）
+# 注意：slot_sin 与 hour_sin 的相关系数实测 0.993，属于"替换"关系而非"叠加"，
+# 所以 spatial 臂显式减掉 hour_sin/hour_cos，避免喂进两列几乎共线的特征。
+SPATIAL = ["slot_sin", "slot_cos", "city_lag_1",
+           "nbr_lag_1", "nbr_lag_4", "nbr_lag_96"]
+
 FEATURE_SETS: dict[str, list[str]] = {
     # A2：C3 消融的推荐组，15 列
     "a2": ["zone_id"] + CALENDAR + ["lag_1", "lag_2", "lag_4", "lag_8", "lag_96"],
     # A4：完整 18 列（含 lag_672 与滚动均值）
     "a4": ["zone_id"] + CALENDAR + ["lag_1", "lag_2", "lag_4", "lag_8", "lag_96",
                                     "lag_672", "roll_mean_4", "roll_mean_96"],
+    # A2 + slot96（替换 hour 正余弦）+ 全市/邻域滞后
+    "a2_spatial": (["zone_id"]
+                   + [c for c in CALENDAR if c not in ("hour_sin", "hour_cos")]
+                   + ["lag_1", "lag_2", "lag_4", "lag_8", "lag_96"]
+                   + SPATIAL),
+    # 对照：只加不清（保留 hour 正余弦），检验"替换"是否真的比"叠加"好
+    "a2_spatial_add": (["zone_id"] + CALENDAR
+                       + ["lag_1", "lag_2", "lag_4", "lag_8", "lag_96"]
+                       + SPATIAL),
 }
 
 BASE_PARAMS = {
@@ -84,6 +99,13 @@ ARMS: dict[str, dict] = {
            "params": {"objective": "regression_l2"}},
     "a4_l1": {"label": "A4+L1（完整特征）", "features": "a4",
               "params": {"objective": "regression_l1"}},
+    # ---- 评审 §4.2：slot96 + 空间特征 ----
+    "spatial": {"label": "A2+slot96+空间（替换 hour 正余弦）", "features": "a2_spatial",
+                "params": {"objective": "regression_l1"}},
+    "spatial_add": {"label": "A2+slot96+空间（保留 hour 正余弦）", "features": "a2_spatial_add",
+                    "params": {"objective": "regression_l1"}},
+    "spatial_tw": {"label": "A2+slot96+空间+Tweedie(1.2)", "features": "a2_spatial",
+                   "params": {"objective": "tweedie", "tweedie_variance_power": 1.2}},
 }
 
 
@@ -257,7 +279,12 @@ def main() -> None:
         feats = [c for c in FEATURE_SETS[spec["features"]] if c in df.columns]
         missing = set(FEATURE_SETS[spec["features"]]) - set(feats)
         if missing:
-            raise SystemExit(f"特征表缺少 {missing}")
+            hint = ""
+            if missing & set(SPATIAL):
+                hint = ("\n该臂需要 slot96/空间特征，请改用 --features "
+                        "data/processed/features_spatial.parquet"
+                        "（先生成：python -m src.features.build_spatial_features）")
+            raise SystemExit(f"臂 {a} 的特征表缺少 {sorted(missing)}，当前表 {feats_path}{hint}")
         seed = args.seed if args.seed is not None else int(spec.get("seed", cfg.get("project", {}).get("seed", 42)))
         log.info("=== 臂 %s（%s），seed=%d，%d 特征 ===", a, spec["label"], seed, len(feats))
         per_arm[a] = run_arm(df, feats, spec["params"], seed, folds,

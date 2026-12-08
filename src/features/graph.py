@@ -35,6 +35,7 @@ log = make_logger("build_graph")
 EARTH_RADIUS_M = 6_371_008.8
 PU_COL = "PULocationID"
 DO_COL = "DOLocationID"
+REQ_TIME_COL = "request_datetime"
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +234,16 @@ def build_od_adjacency(
     log1p: bool = True,
     normalize: str = "row",
     add_self_loops: bool = True,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """从原始 HVFHV parquet 的 PULocationID / DOLocationID 统计 OD 共现。"""
+    """从原始 HVFHV parquet 的 PULocationID / DOLocationID 统计 OD 共现。
+
+    ``start`` / ``end`` 为**下单时间**（``request_datetime``）闭开区间
+    ``[start, end)``。外部评审指出：整月统计会把测试期（2023-01-26 之后）
+    的出行流向当成先验喂给模型，属于时间泄漏。报告里引用的 STGCN 结果必须
+    用 ``end`` 截到训练期末尾（本项目为 ``2023-01-26 23:59``）重建后再跑。
+    """
     files = [Path(f) for f in files]
     if not files:
         raise FileNotFoundError("未提供 OD 原始 parquet 文件")
@@ -244,12 +253,31 @@ def build_od_adjacency(
     counts = np.zeros(n * n, dtype=np.int64)
     total_rows = 0
     valid_rows = 0
+    kept_rows = 0
+
+    start_ts = pd.Timestamp(start) if start is not None else None
+    end_ts = pd.Timestamp(end) if end is not None else None
+    if start_ts is not None and end_ts is not None and start_ts >= end_ts:
+        raise ValueError(f"OD 时间窗无效: start={start_ts} >= end={end_ts}")
+    time_filtered = start_ts is not None or end_ts is not None
 
     for path in files:
         if not path.exists():
             raise FileNotFoundError(f"OD 原始文件不存在: {path}")
-        df = pd.read_parquet(path, columns=[PU_COL, DO_COL])
+        cols = [PU_COL, DO_COL]
+        if time_filtered:
+            cols.append(REQ_TIME_COL)
+        df = pd.read_parquet(path, columns=cols)
         total_rows += len(df)
+        if time_filtered:
+            ts = pd.to_datetime(df[REQ_TIME_COL], errors="coerce")
+            keep = pd.Series(True, index=df.index)
+            if start_ts is not None:
+                keep &= ts >= start_ts
+            if end_ts is not None:
+                keep &= ts < end_ts
+            df = df.loc[keep]
+        kept_rows += len(df)
         pu = pd.to_numeric(df[PU_COL], errors="coerce").to_numpy(dtype=np.float64)
         do = pd.to_numeric(df[DO_COL], errors="coerce").to_numpy(dtype=np.float64)
         finite = np.isfinite(pu) & np.isfinite(do)
@@ -282,7 +310,14 @@ def build_od_adjacency(
         "method": "od",
         "files": [str(f) for f in files],
         "total_rows": int(total_rows),
+        "kept_rows": int(kept_rows),
         "valid_rows": int(valid_rows),
+        "time_window": {
+            "start": str(start_ts) if start_ts is not None else None,
+            "end": str(end_ts) if end_ts is not None else None,
+            "column": REQ_TIME_COL if time_filtered else None,
+            "leakage_safe": bool(time_filtered),
+        },
         "nonzero_pairs": int(np.count_nonzero(counts)),
         "log1p": bool(log1p),
         "normalize": normalize,
@@ -359,6 +394,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-self-loops", action="store_true")
     p.add_argument("--no-od-log1p", action="store_true")
     p.add_argument("--alpha", type=float, default=None, help="hybrid 中 OD 的权重")
+    p.add_argument("--od-start", default=None,
+                   help="OD 统计起始时间（含），按 request_datetime 过滤，如 2023-01-01")
+    p.add_argument("--od-end", default=None,
+                   help="OD 统计结束时间（不含）。训练期末尾 = 2023-01-26 23:59，"
+                        "设置它可消除测试期流向泄漏（评审 §4.3）")
     return p.parse_args()
 
 
@@ -402,6 +442,7 @@ def main() -> None:
         adj, info = build_od_adjacency(
             files, zones, log1p=od_log1p,
             normalize=normalize, add_self_loops=add_self_loops,
+            start=args.od_start, end=args.od_end,
         )
     else:
         files = sorted(raw_dir.glob(raw_glob))
@@ -412,6 +453,7 @@ def main() -> None:
         o_adj, o_info = build_od_adjacency(
             files, zones, log1p=od_log1p,
             normalize="row", add_self_loops=False,
+            start=args.od_start, end=args.od_end,
         )
         blended = (alpha * o_adj + (1.0 - alpha) * c_adj).astype(np.float32)
         adj = normalize_adjacency(blended, mode=normalize, add_self_loops=add_self_loops)
@@ -422,6 +464,8 @@ def main() -> None:
             "od": o_info,
             "normalize": normalize,
             "add_self_loops": bool(add_self_loops),
+            # 顶层冗余一份，便于 save_adjacency 的 meta 一眼看出是否做过泄漏截断
+            "od_time_window": o_info.get("time_window"),
         }
 
     diag = validate_adjacency(adj, n_zones)

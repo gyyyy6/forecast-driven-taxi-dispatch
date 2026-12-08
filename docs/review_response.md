@@ -93,6 +93,37 @@ OD 图的畸变最严重：自环权重被放大 34 倍，邻域聚合从 0.985 
 - `head` 应作用在完整时间维上，避免末帧被零填充污染；
 - 若要保留"轻量"定位，至少加一个可学习的节点嵌入（263×d），成本很小。
 
+**2026-12-08 更新：三项已实现为开关**（`--causal` / `--head-mode` /
+`--node-emb`，默认关闭 = 旧行为可复现），并加了 `--seed` 与
+`set_determinism()`。本机仍无 GPU，验证放到 Colab，见 §7。
+
+### 2.5 OD 图泄漏：成立，但量级可忽略（已量化）
+
+评审指出 `build_od_adjacency` 读整月 parquet，把测试期（01-27 之后）的
+出行流向当先验。**这条成立**，已加 `--od-start/--od-end` 时间截断。
+
+但"影响多大"可以不用 GPU 就回答。用训练期订单（`request_datetime <
+2023-01-22 16:45`，1,270 万行，占全月 68.7%）重建 hybrid 图，与全月图对比：
+
+| 指标 | 数值 |
+| --- | --- |
+| 非对角元 Pearson 相关 | **0.9987** |
+| 每行 top-8 邻居重合度 | **7.97 / 8**（最少 7，最多 8） |
+| 完全相同的行 | **255 / 263** |
+| 自环权重 | 0.5019 → 0.5019 |
+| 单边最大变化 | 0.0625 |
+| 权重变大 / 变小 / 不变 | 34.2% / 48.9% / 16.9% |
+
+结论：OD 图是**结构先验**（哪两个区之间有往来），不是时序信号，
+少算 30% 的订单几乎不改变它的形状。所以这条批评应降级为：
+
+> 泄漏确实存在，但量级可忽略（相关 0.9987）。**真正让历史 STGCN 结果
+> 不可引用的是二次归一化 bug**（自环 0.5019→0.6676，邻域聚合权重
+> 0.498→0.332，偏差 33%），不是泄漏。
+
+这条对报告有用：它让"图泄漏"这个攻击面变成一个**已测过、可忽略**的脚注，
+而不是一个悬而未决的疑问。
+
 ## 3. 两个新证据
 
 ### 3.1 CV：单窗口确实不可靠，但配对设计可用
@@ -199,24 +230,67 @@ A7 一次删 9 列、A6 只删 1 列，1.15pp vs 0.28pp 里混了维度效应。
 3. 这条修正对主结论无影响（我们不靠特征重要性论证任何事），但它会让报告
    少一个明显的攻击面。
 
-### 4.2 slot96 + 空间特征 + 调参（约 40 行 + 1 小时）
+### 4.2 slot96 + 空间特征（已实现，待 CV 验证）
 
-- `slot = hour*4 + minute//15`，`slot_sin/cos` 周期 96，替换 `hour_sin/cos`；
-- 全市 `lag_1` 均值 + 邻域 k=8 的 `lag_1/4/96` 均值（均用 t−1 及之前，无泄漏）；
-- 扩 `num_leaves` 到 255/511 + Optuna 30~50 trial，**并把早停指标与选参指标统一**
-  （现在早停 MAE、选参 WAPE）。
+已新增 `src/features/build_spatial_features.py`，输出
+`data/processed/features_spatial.parquet`（782,688 行 × 27 列，原表 + 6 列），
+并在 `cv_eval.ARMS` 注册三个新臂（`spatial` / `spatial_add` / `spatial_tw`），
+在 4 折 rolling-origin 上做配对比较。**没有**只报单窗口数字。
 
-落库方式建议：新增 `src/features/build_spatial_features.py` 写
-`features_spatial.parquet`（不覆盖原表），`train_lgbm --features ... --feature-list ...`
-读取；再用 `cv_eval` 的 `ARMS` 注册新臂做配对比较。**不要**只在单窗口上报 −2.6%。
+实现过程中发现两个必须记录的事实：
 
-### 4.3 STGCN 可复现性（半天，取决于是否有 GPU）
+**（1）`slot_sin` 与 `hour_sin` 的相关系数是 0.993，只能替换、不能叠加。**
+因为 `slot = hour*4 + q`（q 为 15 分钟序号），`sin(2π·slot/96) =
+sin(2π·hour/24 + 2π·q/96)`，两者只差一个小相位。所以 `spatial` 臂显式
+**减掉** `hour_sin/cos` 再加 `slot_sin/cos`；另设 `spatial_add` 臂做
+"只加不清"的对照，检验替换是否真的优于叠加。
 
-- `torch.manual_seed` + `np.random.seed` + `torch.use_deterministic_algorithms`；
-- 把 `metrics.json` / `checkpoint` / `adjacency.npy` / `feature_tensor.npy` 一起入库
-  （小文件可入 git，大文件走 release）；
-- `build_od_adjacency` 只读训练期（≤ 2023-01-26）的原始 parquet，重建一次后
-  比较新旧图的差异，并在报告里注明"静态先验，影响有限但已消除泄漏"。
+**（2）hybrid 邻接矩阵密度 0.82，平均每行 216 个邻居——它其实不是局部图。**
+OD 计数做了 `log1p`，任何有 1 单往来的区域对都会变成 ≥0.69 的权重，
+263×263 里有 82% 的格子非零。后果有两个：
+
+- 在这张图上做"邻居均值"等于做"全市均值"，与 `city_lag_1` 共线，白加一列。
+  所以空间特征一律改用**质心 k=8 的物理邻居**（实测平均 9.5 个邻居、密度 0.036）；
+- 这也给 STGCN 为什么打不过 LightGBM 提供了一个结构性解释：
+  **GCN 在这种近完全图上做的是全局混合**，等价于给每个区加一个"全市活动强度"
+  的线性变换，而这一列特征 LightGBM 一个 split 就能拿到。图卷积没带来额外信息。
+
+新特征与既有特征的冗余度（实测）：
+
+| 新特征 | 对比 | Pearson r |
+| --- | --- | --- |
+| `nbr_lag_1` | `lag_1` | +0.638 |
+| `nbr_lag_96` | `lag_96` | +0.638 |
+| `city_lag_1` | `lag_1` | +0.363 |
+| `city_lag_1` | `nbr_lag_1` | +0.501 |
+| `slot_sin` | `hour_sin` | **+0.993** ← 冗余，故替换 |
+
+邻域与全市两列都不与局部滞后共线（0.36~0.64），说明它们确实携带新信息，
+不是把已有列换个写法。
+
+> 仍未做：扩 `num_leaves` 到 255/511 + Optuna。理由是 CV 已证明折间标准差
+> 0.278 MAE，任何小于此的单点调参差异不可辨识；要调必须同样走 4 折配对，
+> 成本是纯调参的 4 倍。留作 Future Work 更诚实。
+
+### 4.3 STGCN 可复现性（代码已就绪，待 GPU 执行）
+
+本机无 torch，故只完成"不依赖 GPU 的部分"，训练侧打包成 Colab 一次跑完，
+操作见 **`docs/experiments/colab_guide.md`**。
+
+已完成（本机）：
+- `torch.manual_seed` + `np.random.seed` + `torch.use_deterministic_algorithms`
+  （`stgnn.set_determinism`，含 `CUBLAS_WORKSPACE_CONFIG=:4096:8`）；
+- `--seed` / `--patience` / `--artifact-dir`：跑完把
+  `metrics.json` / `run.json` / `adjacency.npy` 一起落盘，便于跨机器审计；
+- `build_od_adjacency` 加 `--od-start/--od-end`，已重建无泄漏图
+  `adjacency_trainonly.npy`；另存一份 `adjacency_doublenorm.npy`
+  用于复现旧 bug 现场；
+- `--causal` / `--head-mode` / `--node-emb` 三个结构开关，默认关闭。
+
+待执行（Colab，约 1 小时）：六个对照运行 `r0_legacy` / `r1_bugfix` /
+`r2_clean` / `r3_det_a` / `r3_det_b` / `r4_struct`，回答三件事——
+修 bug 值多少、去泄漏值多少（预期 ≈0，见 §2.5）、结构修正值多少，
+以及同种子两次是否逐位一致。
 
 ### 4.4 不建议做
 
@@ -246,7 +320,24 @@ python -m src.simulation.experiment_signal --suite s002,s003 --seeds 8 \
 
 # 暖机期开关（可选）
 python -m src.models.train_lgbm --drop-warmup --tag warmup_dropped
+
+# ---- 2026-12-08 新增 ----
+
+# 无泄漏 OD 图（训练期末尾截断，约 2 秒）
+python -m src.features.graph --method hybrid --alpha 0.5 \
+  --od-end "2023-01-22 16:45:00" --out data/processed/adjacency_trainonly.npy
+
+# slot96 + 空间特征（1.7 秒）
+python -m src.features.build_spatial_features
+
+# 空间特征臂的 CV（约 35 分钟；本机建议放到 Colab）
+python -m src.models.cv_eval --features data/processed/features_spatial.parquet \
+  --arms e0,spatial,spatial_add,spatial_tw --folds 4 --test-days 3.5
+
+# STGCN 六次对照（需 GPU，见 docs/experiments/colab_guide.md）
+python notebooks/colab_stgnn_runner.py --full --epochs 100 --patience 10
 ```
 
 产物：`data/processed/experiments/cv/{cv_summary.json,cv_folds.parquet}`、
-`data/processed/simulation/signal_quality/signal_quality.parquet`。
+`data/processed/simulation/signal_quality/signal_quality.parquet`、
+`data/processed/features_spatial.parquet`、`colab_results/summary.md`。
